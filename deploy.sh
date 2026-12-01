@@ -5,8 +5,8 @@
 set -e
 
 # ── Configurable variables ──────────────────────────────────────────
-AGE_SOURCE="D:/dev/lawgraph/age-source"
-PGVECTOR_SOURCE="D:/dev/lawgraph/pgvector"
+AGE_SOURCE="D:/odoochain/age-source"
+PGVECTOR_SOURCE="D:/dev/pgvector"
 PG_PORT=5433
 PG_DATA="D:/mydata/pgdata"
 PG_DATABASE="age_test"
