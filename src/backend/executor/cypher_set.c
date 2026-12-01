@@ -21,11 +21,15 @@
 
 #include "common/hashfn.h"
 #include "executor/executor.h"
+#include "executor/nodeModifyTable.h"
 #include "storage/bufmgr.h"
 #include "utils/rls.h"
 
 #include "executor/cypher_executor.h"
 #include "executor/cypher_utils.h"
+#include "utils/age_global_graph.h"
+#include "catalog/ag_graph.h"
+#include "utils/agtype.h"
 
 static void begin_cypher_set(CustomScanState *node, EState *estate,
                                 int eflags);
@@ -109,6 +113,12 @@ static HeapTuple update_entity_tuple(ResultRelInfo *resultRelInfo,
 
     estate->es_result_relations = &resultRelInfo;
 
+    /*
+     * Initialize generated-column state in the per-tuple context before
+     * lock-mode selection can initialize it in the query context.
+     */
+    init_result_rel_info_generated(resultRelInfo, estate);
+
     lockmode = ExecUpdateLockMode(estate, resultRelInfo);
 
     lock_result = heap_lock_tuple(resultRelInfo->ri_RelationDesc, old_tuple,
@@ -128,6 +138,28 @@ static HeapTuple update_entity_tuple(ResultRelInfo *resultRelInfo,
             close_indices = true;
         }
         ExecStoreVirtualTuple(elemTupleSlot);
+
+        /*
+         * Recompute any stored generated columns before materializing the heap
+         * tuple. The slot's tuple descriptor is the full relation descriptor,
+         * which may include a GENERATED ALWAYS ... STORED column that the SET
+         * path does not populate; leaving those slot entries uninitialized makes
+         * heap_form_tuple() segfault on the garbage values (issue #2450).
+         */
+        if (resultRelInfo->ri_RelationDesc->rd_att->constr != NULL &&
+            resultRelInfo->ri_RelationDesc->rd_att->constr->has_generated_stored)
+        {
+            /*
+             * A generation expression may reference the tableoid system column,
+             * so the slot must carry the relation's OID before we recompute the
+             * stored generated columns (mirrors PostgreSQL's own ExecUpdate path).
+             */
+            elemTupleSlot->tts_tableOid =
+                RelationGetRelid(resultRelInfo->ri_RelationDesc);
+            ExecComputeStoredGenerated(resultRelInfo, estate, elemTupleSlot,
+                                       CMD_UPDATE);
+        }
+
         tuple = ExecFetchSlotHeapTuple(elemTupleSlot, true, NULL);
         tuple->t_self = old_tuple->t_self;
 
@@ -211,18 +243,24 @@ static HeapTuple update_entity_tuple(ResultRelInfo *resultRelInfo,
 }
 
 /*
- * When the CREATE clause is the last cypher clause, consume all input from the
- * previous clause(s) in the first call of exec_cypher_create.
+ * When SET or REMOVE is the last Cypher clause, consume all input from the
+ * previous clauses in the first call of exec_cypher_set.
  */
 static void process_all_tuples(CustomScanState *node)
 {
     cypher_set_custom_scan_state *css = (cypher_set_custom_scan_state *)node;
     TupleTableSlot *slot;
     EState *estate = css->css.ss.ps.state;
+    ExprContext *econtext = css->css.ss.ps.ps_ExprContext;
 
     do
     {
+        /* Release scratch retained by the preceding input row. */
+        ResetExprContext(econtext);
         process_update_list(node);
+
+        /* Release generated-column scratch before reading the next row. */
+        ResetPerTupleExprContext(estate);
         Decrement_Estate_CommandId(estate)
         slot = ExecProcNode(node->ss.ps.lefttree);
         Increment_Estate_CommandId(estate)
@@ -325,8 +363,7 @@ static agtype_value *replace_entity_in_path(agtype_value *path,
 static void update_all_paths(CustomScanState *node, graphid id,
                              agtype *updated_entity)
 {
-    cypher_set_custom_scan_state *css = (cypher_set_custom_scan_state *)node;
-    ExprContext *econtext = css->css.ss.ps.ps_ExprContext;
+    ExprContext *econtext = node->ss.ps.ps_ExprContext;
     TupleTableSlot *scanTupleSlot = econtext->ecxt_scantuple;
     int i;
 
@@ -372,17 +409,28 @@ static void update_all_paths(CustomScanState *node, graphid id,
     }
 }
 
-static void process_update_list(CustomScanState *node)
+/*
+ * Core SET logic that can be called from any executor (SET, MERGE, etc.).
+ * Takes the CustomScanState for expression context and a
+ * cypher_update_information describing which properties to set.
+ */
+void apply_update_list(CustomScanState *node,
+                       cypher_update_information *set_info)
 {
-    cypher_set_custom_scan_state *css = (cypher_set_custom_scan_state *)node;
-    ExprContext *econtext = css->css.ss.ps.ps_ExprContext;
+    ExprContext *econtext = node->ss.ps.ps_ExprContext;
     TupleTableSlot *scanTupleSlot = econtext->ecxt_scantuple;
     ListCell *lc;
-    EState *estate = css->css.ss.ps.state;
+    EState *estate = node->ss.ps.state;
     int *luindex = NULL;
     int lidx = 0;
     HTAB *qual_cache = NULL;
     HASHCTL hashctl;
+    HTAB *index_cache = NULL;
+    HASHCTL idx_hashctl;
+    MemoryContext old_context;
+
+    /* Allocate transient update state in the per-tuple context. */
+    old_context = MemoryContextSwitchTo(econtext->ecxt_per_tuple_memory);
 
     /* allocate an array to hold the last update index of each 'entity' */
     luindex = palloc0(sizeof(int) * scanTupleSlot->tts_nvalid);
@@ -395,6 +443,13 @@ static void process_update_list(CustomScanState *node)
     qual_cache = hash_create("update_qual_cache", 8, &hashctl,
                              HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 
+    MemSet(&idx_hashctl, 0, sizeof(idx_hashctl));
+    idx_hashctl.keysize = sizeof(Oid);
+    idx_hashctl.entrysize = sizeof(IndexCacheEntry);
+    idx_hashctl.hcxt = CurrentMemoryContext;
+    index_cache = hash_create("update_index_cache", 8, &idx_hashctl,
+                              HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+
     /*
      * Iterate through the SET items list and store the loop index of each
      * 'entity' update. As there is only one entry for each entity, this will
@@ -404,7 +459,7 @@ static void process_update_list(CustomScanState *node)
      * to correctly update an 'entity' after all other previous updates to that
      * 'entity' have been done.
      */
-    foreach (lc, css->set_list->set_items)
+    foreach (lc, set_info->set_items)
     {
         cypher_update_item *update_item = NULL;
 
@@ -419,7 +474,7 @@ static void process_update_list(CustomScanState *node)
     lidx = 0;
 
     /* iterate through SET set items */
-    foreach (lc, css->set_list->set_items)
+    foreach (lc, set_info->set_items)
     {
         agtype_value *altered_properties;
         agtype_value *original_entity_value;
@@ -427,7 +482,7 @@ static void process_update_list(CustomScanState *node)
         agtype_value *id;
         agtype_value *label;
         agtype *original_entity;
-        agtype *new_property_value;
+        agtype *new_property_value = NULL;
         TupleTableSlot *slot;
         ResultRelInfo *resultRelInfo;
         ScanKeyData scan_keys[1];
@@ -437,8 +492,13 @@ static void process_update_list(CustomScanState *node)
         cypher_update_item *update_item;
         Datum new_entity;
         HeapTuple heap_tuple;
-        char *clause_name = css->set_list->clause_name;
+        char *clause_name = set_info->clause_name;
         int cid;
+        Oid index_oid = InvalidOid;
+        Relation rel;
+        Oid relid;
+        IndexCacheEntry *idx_entry;
+        bool found_idx_entry;
 
         update_item = (cypher_update_item *)lfirst(lc);
 
@@ -485,10 +545,42 @@ static void process_update_list(CustomScanState *node)
          * this is a REMOVE clause or the variable references a variable that is
          * NULL. It will be possible for a variable to be NULL when OPTIONAL
          * MATCH is implemented.
+         *
+         * If prop_expr is set (used by MERGE ON CREATE/MATCH SET), evaluate
+         * the expression directly rather than reading from the scan tuple.
+         * The planner may have stripped the target entry at prop_position.
          */
         if (update_item->remove_item)
         {
             remove_property = true;
+        }
+        else if (update_item->prop_expr != NULL)
+        {
+            ExprState *expr_state;
+            Datum val;
+            bool isnull;
+
+            /*
+             * Use the pre-initialized ExprState if available (set during
+             * plan init in begin_cypher_merge). Fall back to per-row init
+             * for callers that haven't pre-initialized (e.g. plain SET).
+             */
+            if (update_item->prop_expr_state != NULL)
+            {
+                expr_state = update_item->prop_expr_state;
+            }
+            else
+            {
+                expr_state = ExecInitExpr((Expr *)update_item->prop_expr,
+                                          (PlanState *)node);
+            }
+            val = ExecEvalExpr(expr_state, econtext, &isnull);
+            remove_property = isnull;
+
+            if (!isnull)
+            {
+                new_property_value = DATUM_GET_AGTYPE_P(val);
+            }
         }
         else
         {
@@ -503,7 +595,7 @@ static void process_update_list(CustomScanState *node)
         {
             new_property_value = NULL;
         }
-        else
+        else if (update_item->prop_expr == NULL)
         {
             new_property_value = DATUM_GET_AGTYPE_P(scanTupleSlot->tts_values[update_item->prop_position - 1]);
         }
@@ -536,17 +628,28 @@ static void process_update_list(CustomScanState *node)
         }
 
         resultRelInfo = create_entity_result_rel_info(
-            estate, css->set_list->graph_name, label_name);
+            estate, set_info->graph_name, label_name);
 
-        slot = ExecInitExtraTupleSlot(
-            estate, RelationGetDescr(resultRelInfo->ri_RelationDesc),
+        rel = resultRelInfo->ri_RelationDesc;
+        relid = RelationGetRelid(rel);
+
+        idx_entry = hash_search(index_cache, &relid, HASH_ENTER, &found_idx_entry);
+        if (!found_idx_entry)
+        {
+            /*  Check if there is a valid  index on the 'id' column */
+            idx_entry->index_oid = find_usable_btree_index_for_attr(rel, 1);
+        }
+        index_oid = idx_entry->index_oid;
+
+        /* Do not accumulate per-row slots in estate->es_tupleTable. */
+        slot = MakeSingleTupleTableSlot(
+            RelationGetDescr(resultRelInfo->ri_RelationDesc),
             &TTSOpsHeapTuple);
 
         /* Setup RLS policies if RLS is enabled */
         if (check_enable_rls(resultRelInfo->ri_RelationDesc->rd_id,
                              InvalidOid, true) == RLS_ENABLED)
         {
-            Oid relid = RelationGetRelid(resultRelInfo->ri_RelationDesc);
             RLSCacheEntry *entry;
             bool found;
 
@@ -562,8 +665,10 @@ static void process_update_list(CustomScanState *node)
                 /* Setup security quals */
                 entry->qualExprs = setup_security_quals(resultRelInfo, estate,
                                                         node, CMD_UPDATE);
-                entry->slot = ExecInitExtraTupleSlot(
-                    estate, RelationGetDescr(resultRelInfo->ri_RelationDesc),
+
+                /* The per-row RLS cache owns this standalone slot. */
+                entry->slot = MakeSingleTupleTableSlot(
+                    RelationGetDescr(resultRelInfo->ri_RelationDesc),
                     &TTSOpsHeapTuple);
             }
             else
@@ -582,7 +687,7 @@ static void process_update_list(CustomScanState *node)
         if (original_entity_value->type == AGTV_VERTEX)
         {
             new_entity = make_vertex(GRAPHID_GET_DATUM(id->val.int_value),
-                                     CStringGetDatum(label_name),
+                                     string_to_agtype(label_name),
                                      AGTYPE_P_GET_DATUM(agtype_value_to_agtype(altered_properties)));
 
             slot = populate_vertex_tts(slot, id, altered_properties);
@@ -595,7 +700,7 @@ static void process_update_list(CustomScanState *node)
             new_entity = make_edge(GRAPHID_GET_DATUM(id->val.int_value),
                                    GRAPHID_GET_DATUM(startid->val.int_value),
                                    GRAPHID_GET_DATUM(endid->val.int_value),
-                                   CStringGetDatum(label_name),
+                                   string_to_agtype(label_name),
                                    AGTYPE_P_GET_DATUM(agtype_value_to_agtype(altered_properties)));
 
             slot = populate_edge_tts(slot, id, startid, endid,
@@ -628,63 +733,136 @@ static void process_update_list(CustomScanState *node)
 
         if (luindex[update_item->entity_position - 1] == lidx)
         {
-            /*
-             * Setup the scan key to require the id field on-disc to match the
-             * entity's graphid.
-             */
-            ScanKeyInit(&scan_keys[0], 1, BTEqualStrategyNumber, F_GRAPHIDEQ,
-                        GRAPHID_GET_DATUM(id->val.int_value));
-            /*
-             * Setup the scan description, with the correct snapshot and scan
-             * keys.
-             */
-            scan_desc = table_beginscan(resultRelInfo->ri_RelationDesc,
-                                        estate->es_snapshot, 1, scan_keys);
-            /* Retrieve the tuple. */
-            heap_tuple = heap_getnext(scan_desc, ForwardScanDirection);
+            if (OidIsValid(index_oid))
+             {
+                Relation index_rel;
+                IndexScanDesc idx_scan_desc;
+                TupleTableSlot *index_slot;
 
-            /*
-             * If the heap tuple still exists (It wasn't deleted between the
-             * match and this SET/REMOVE) update the heap_tuple.
-             */
-            if (HeapTupleIsValid(heap_tuple))
-            {
-                bool should_update = true;
-                Oid relid = RelationGetRelid(resultRelInfo->ri_RelationDesc);
+                index_rel = index_open(index_oid, RowExclusiveLock);
+                
+                /*
+                 * Setup the scan key to require the id field on-disc to match the
+                 * entity's graphid.
+                 */
+                ScanKeyInit(&scan_keys[0], 1, BTEqualStrategyNumber, F_GRAPHIDEQ,
+                            GRAPHID_GET_DATUM(id->val.int_value));
 
-                /* Check RLS security quals (USING policy) before update */
-                if (check_enable_rls(relid, InvalidOid, true) == RLS_ENABLED)
+                index_slot = table_slot_create(rel, NULL);
+                idx_scan_desc = index_beginscan(rel, index_rel, estate->es_snapshot, NULL, 1, 0);
+                index_rescan(idx_scan_desc, scan_keys, 1, NULL, 0);
+
+                if (index_getnext_slot(idx_scan_desc, ForwardScanDirection, index_slot))
                 {
-                    RLSCacheEntry *entry;
+                    bool shouldFree;
+                    
+                    /* Retrieve the tuple from the slot */
+                    heap_tuple = ExecFetchSlotHeapTuple(index_slot, true, &shouldFree);
 
-                    /* Entry was already created earlier when setting up WCOs */
-                    entry = hash_search(qual_cache, &relid, HASH_FIND, NULL);
-                    if (!entry)
+                    if (HeapTupleIsValid(heap_tuple))
                     {
-                        ereport(ERROR,
-                                (errcode(ERRCODE_INTERNAL_ERROR),
-                                 errmsg("missing RLS cache entry for relation %u",
-                                        relid)));
+                        bool should_update = true;
+                        HeapTuple original_tuple = heap_tuple;
+                        
+                        /* Check RLS security quals (USING policy) before update */
+                        if (check_enable_rls(relid, InvalidOid, true) == RLS_ENABLED)
+                        {
+                            RLSCacheEntry *entry;
+
+                            /* Entry was already created earlier when setting up WCOs */
+                            entry = hash_search(qual_cache, &relid, HASH_FIND, NULL);
+                            if (!entry)
+                            {
+                                ereport(ERROR,
+                                        (errcode(ERRCODE_INTERNAL_ERROR),
+                                        errmsg("missing RLS cache entry for relation %u",
+                                                relid)));
+                            }
+
+                            ExecStoreHeapTuple(heap_tuple, entry->slot, false);
+                            should_update = check_security_quals(entry->qualExprs,
+                                                                entry->slot,
+                                                                econtext);
+                        }
+
+                        /* Silently skip if USING policy filters out this row */
+                        if (should_update)
+                        {
+                            heap_tuple = update_entity_tuple(resultRelInfo, slot, estate,
+                                                            original_tuple);
+                        }
+
+                        if (shouldFree)
+                        {
+                            heap_freetuple(original_tuple);
+                        }
+                    }
+                }
+
+                ExecDropSingleTupleTableSlot(index_slot);
+                index_endscan(idx_scan_desc);
+                index_close(index_rel, RowExclusiveLock);
+            } 
+            else 
+            {
+                /*
+                * Setup the scan key to require the id field on-disc to match the
+                * entity's graphid.
+                */
+               ScanKeyInit(&scan_keys[0], 1, BTEqualStrategyNumber, F_GRAPHIDEQ,
+                            GRAPHID_GET_DATUM(id->val.int_value));
+                /*
+                 * Setup the scan description, with the correct snapshot and scan
+                 * keys.
+                 */
+                scan_desc = table_beginscan(resultRelInfo->ri_RelationDesc,
+                                            estate->es_snapshot, 1, scan_keys);
+                /* Retrieve the tuple. */
+                heap_tuple = heap_getnext(scan_desc, ForwardScanDirection);
+
+                /*
+                * If the heap tuple still exists (It wasn't deleted between the
+                * match and this SET/REMOVE) update the heap_tuple.
+                */
+                if (HeapTupleIsValid(heap_tuple))
+                {
+                    bool should_update = true;
+
+                    /* Check RLS security quals (USING policy) before update */
+                    if (check_enable_rls(relid, InvalidOid, true) == RLS_ENABLED)
+                    {
+                        RLSCacheEntry *entry;
+
+                        /* Entry was already created earlier when setting up WCOs */
+                        entry = hash_search(qual_cache, &relid, HASH_FIND, NULL);
+                        if (!entry)
+                        {
+                            ereport(ERROR,
+                                    (errcode(ERRCODE_INTERNAL_ERROR),
+                                    errmsg("missing RLS cache entry for relation %u",
+                                            relid)));
+                        }
+
+                        ExecStoreHeapTuple(heap_tuple, entry->slot, false);
+                        should_update = check_security_quals(entry->qualExprs,
+                                                            entry->slot,
+                                                            econtext);
                     }
 
-                    ExecStoreHeapTuple(heap_tuple, entry->slot, false);
-                    should_update = check_security_quals(entry->qualExprs,
-                                                         entry->slot,
-                                                         econtext);
+                    /* Silently skip if USING policy filters out this row */
+                    if (should_update)
+                    {
+                        heap_tuple = update_entity_tuple(resultRelInfo, slot, estate,
+                                                        heap_tuple);
+                    }
                 }
-
-                /* Silently skip if USING policy filters out this row */
-                if (should_update)
-                {
-                    heap_tuple = update_entity_tuple(resultRelInfo, slot, estate,
-                                                     heap_tuple);
-                }
+                /* close the ScanDescription */
+                table_endscan(scan_desc);
             }
-            /* close the ScanDescription */
-            table_endscan(scan_desc);
         }
 
         estate->es_snapshot->curcid = cid;
+        ExecDropSingleTupleTableSlot(slot);
         /* close relation */        
         ExecCloseIndices(resultRelInfo);
         table_close(resultRelInfo->ri_RelationDesc, RowExclusiveLock);
@@ -693,11 +871,36 @@ static void process_update_list(CustomScanState *node)
         lidx++;
     }
 
+    /* Release standalone RLS slots before destroying their owning cache. */
+    {
+        HASH_SEQ_STATUS seq;
+        RLSCacheEntry *entry;
+
+        hash_seq_init(&seq, qual_cache);
+        while ((entry = (RLSCacheEntry *)hash_seq_search(&seq)) != NULL)
+        {
+            if (entry->slot != NULL)
+            {
+                ExecDropSingleTupleTableSlot(entry->slot);
+            }
+        }
+    }
+
     /* Clean up the cache */
     hash_destroy(qual_cache);
+    hash_destroy(index_cache);
 
     /* free our lookup array */
     pfree_if_not_null(luindex);
+
+    MemoryContextSwitchTo(old_context);
+}
+
+static void process_update_list(CustomScanState *node)
+{
+    cypher_set_custom_scan_state *css = (cypher_set_custom_scan_state *)node;
+
+    apply_update_list(node, css->set_list);
 }
 
 static TupleTableSlot *exec_cypher_set(CustomScanState *node)
@@ -710,6 +913,9 @@ static TupleTableSlot *exec_cypher_set(CustomScanState *node)
 
     saved_resultRels = estate->es_result_relations;
 
+    /* Release EState per-tuple scratch before fetching the next input row. */
+    ResetPerTupleExprContext(estate);
+
     /* Process the subtree first */
     Decrement_Estate_CommandId(estate);
     slot = ExecProcNode(node->ss.ps.lefttree);
@@ -717,6 +923,29 @@ static TupleTableSlot *exec_cypher_set(CustomScanState *node)
 
     if (TupIsNull(slot))
     {
+        /*
+         * This clause is finished. Make everything it wrote visible to the
+         * clauses that read after it.
+         *
+         * Updated tuples are written with the global command id (see the cid
+         * in update_entity_tuple), and CommandCounterIncrement() advances that
+         * id once per input row. es_snapshot->curcid does not follow it, so
+         * without this it stays one step past the command id used by the first
+         * input row, and every later row's update is invisible for the rest of
+         * the statement. Same defect as the CREATE path (issue #2493).
+         *
+         * Syncing here, rather than after each row, is what keeps the clause
+         * from seeing its own writes: by this point the subtree is exhausted,
+         * so raising curcid cannot feed an updated row back into the pattern
+         * that updated it.
+         *
+         * Max() because Increment_Estate_CommandId can push curcid above the
+         * global command id, and lowering it would hide tuples that are
+         * already visible.
+         */
+        estate->es_snapshot->curcid = Max(estate->es_snapshot->curcid,
+                                          GetCurrentCommandId(false));
+
         return NULL;
     }
 
@@ -732,13 +961,21 @@ static TupleTableSlot *exec_cypher_set(CustomScanState *node)
         /* increment the command counter to reflect the updates */
         CommandCounterIncrement();
 
+        /* invalidate VLE cache — graph was mutated */
+        increment_graph_version(get_graph_oid(css->set_list->graph_name));
+
         return NULL;
     }
 
+    /* Release scratch allocated by this CustomScan for the preceding row. */
+    ResetExprContext(econtext);
     process_update_list(node);
 
     /* increment the command counter to reflect the updates */
     CommandCounterIncrement();
+
+    /* invalidate VLE cache — graph was mutated */
+    increment_graph_version(get_graph_oid(css->set_list->graph_name));
 
     estate->es_result_relations = saved_resultRels;
 

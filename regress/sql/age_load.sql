@@ -17,11 +17,12 @@
  * under the License.
  */
 
-\! rm -rf /tmp/age/age_load
-\! mkdir -p /tmp/age
-\! cp -r regress/age_load/data /tmp/age/age_load
+\! perl regress/age_load/prepare.pl
 
 LOAD 'age';
+\set ECHO none
+\i regress/results/age_load_setup.sql
+\set ECHO all
 
 SET search_path TO ag_catalog;
 
@@ -180,19 +181,79 @@ SELECT load_labels_from_file('agload_conversion', 'Person1', 'age_load/conversio
 SELECT load_edges_from_file('agload_conversion', 'Edges1', 'age_load/conversion_edges.txt', true);
 
 -- check wrong extension
-\! touch /tmp/age/age_load/conversion_vertices.txt
-\! touch /tmp/age/age_load/conversion_edges.txt
+\! perl regress/age_load/prepare.pl --touch
 SELECT load_labels_from_file('agload_conversion', 'Person1', 'age_load/conversion_vertices.txt', true, true);
 SELECT load_edges_from_file('agload_conversion', 'Edges1', 'age_load/conversion_edges.txt', true);
 
 -- check outside sandbox directory
 SELECT load_labels_from_file('agload_conversion', 'Person1', '../../etc/passwd', true, true);
 SELECT load_edges_from_file('agload_conversion', 'Edges1', '../../etc/passwd', true);
+SELECT load_labels_from_file('agload_conversion', 'Person1', '/absolute.csv', true, true);
+SELECT load_edges_from_file('agload_conversion', 'Edges1', 'C:relative.csv', true);
+SELECT load_labels_from_file('agload_conversion', 'Person1', 'age_load/countries.csv:stream.csv', true, true);
+SELECT load_labels_from_file('agload_conversion', 'Person1', repeat('x', 4096) || '.csv', true, true);
+
+-- Only administrators may select the CSV sandbox.
+SET age.csv_directory = 'relative/path';
+CREATE ROLE age_csv_reader;
+GRANT pg_read_server_files TO age_csv_reader;
+SET ROLE age_csv_reader;
+SET age.csv_directory = '/';
+RESET ROLE;
+DROP ROLE age_csv_reader;
 
 --
 -- Cleanup
 --
 SELECT drop_graph('agload_conversion', true);
+
+--
+-- Issue 2449: mis-delimited / malformed load files must fail with a clear
+-- error instead of segfaulting or silently corrupting data. Edge files
+-- require the 4 fixed columns; a file that is not comma-delimited parses as
+-- a single column, so this must be rejected at the header.
+--
+SELECT create_graph('agload_delim');
+SELECT create_vlabel('agload_delim', 'V');
+SELECT create_elabel('agload_delim', 'E');
+
+-- pipe-delimited edge file -> parses to 1 column -> clean error at the header
+-- (was a segfault)
+SELECT load_edges_from_file('agload_delim', 'E', 'age_load/bad_delim_edges.csv');
+
+-- per-row guards (header is valid, but an individual data row is ragged):
+-- an edge row with fewer than 4 columns -> clean error (was an OOB read of
+-- the fixed fields[1..3])
+SELECT load_edges_from_file('agload_delim', 'E', 'age_load/edges_short_row.csv');
+
+-- an edge row with more columns than the header -> clean error (was an OOB
+-- read of header[i] in create_agtype_from_list_i)
+SELECT load_edges_from_file('agload_delim', 'E', 'age_load/edges_long_row.csv');
+
+-- a label row with more columns than the header -> clean error (was an OOB
+-- read of header[i] in create_agtype_from_list)
+SELECT load_labels_from_file('agload_delim', 'V', 'age_load/labels_long_row.csv');
+
+SELECT drop_graph('agload_delim', true);
+
+--
+-- Test delimiter parameter for pipe-delimited files
+--
+SELECT create_graph('agload_pipe');
+SELECT create_vlabel('agload_pipe', 'City');
+SELECT create_elabel('agload_pipe', 'Connected');
+
+-- pipe-delimited vertex file with delimiter parameter
+SELECT load_labels_from_file('agload_pipe', 'City', 'age_load/pipe_vertices.csv', true, false, '|');
+
+-- pipe-delimited edge file with delimiter parameter
+SELECT load_edges_from_file('agload_pipe', 'Connected', 'age_load/pipe_edges.csv', false, '|');
+
+-- verify data loaded correctly
+SELECT * FROM cypher('agload_pipe', $$ MATCH (n:City) RETURN n.name, n.country ORDER BY n.name $$) AS (name agtype, country agtype);
+SELECT * FROM cypher('agload_pipe', $$ MATCH (a:City)-[e:Connected]->(b:City) RETURN a.name, b.name, e.distance ORDER BY a.name $$) AS (a_name agtype, b_name agtype, distance agtype);
+
+SELECT drop_graph('agload_pipe', true);
 
 --
 -- Test security and permissions

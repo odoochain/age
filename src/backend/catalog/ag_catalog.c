@@ -19,19 +19,27 @@
 
 #include "postgres.h"
 
+#include "access/xact.h"
 #include "catalog/dependency.h"
 #include "catalog/namespace.h"
 #include "catalog/objectaccess.h"
 #include "catalog/pg_class_d.h"
+#include "catalog/pg_extension_d.h"
 #include "catalog/pg_namespace_d.h"
 #include "commands/defrem.h"
+#include "commands/extension.h"
+#include "nodes/parsenodes.h"
 #include "tcop/utility.h"
+#include "utils/inval.h"
 #include "utils/lsyscache.h"
 
 #include "catalog/ag_graph.h"
 #include "catalog/ag_label.h"
 #include "utils/ag_cache.h"
+#include "utils/age_global_graph.h"
 
+static bool extension_cache_is_valid = false;
+static bool age_extension_exists = false;
 static object_access_hook_type prev_object_access_hook;
 static ProcessUtility_hook_type prev_process_utility_hook;
 static bool prev_object_hook_is_set;
@@ -43,8 +51,48 @@ void ag_ProcessUtility_hook(PlannedStmt *pstmt, const char *queryString, bool re
                             QueryEnvironment *queryEnv, DestReceiver *dest,
                             QueryCompletion *qc);
 
-static bool is_age_drop(PlannedStmt *pstmt);
-static void drop_age_extension(DropStmt *stmt);
+static bool is_age_drop(DropStmt *drop_stmt);
+static bool vacuum_rewrites_heap(VacuumStmt *vacuum_stmt);
+static void invalidate_graph_for_rangevar(RangeVar *relation);
+
+static void
+invalidate_extension_cache_callback(Datum argument, Oid relationId)
+{
+    if (!OidIsValid(relationId) || relationId == ExtensionRelationId)
+    {
+        extension_cache_is_valid = false;
+    }
+}
+
+/*
+ * We don't want most of hooks to do anything if the "age" extension isn't
+ * created. However, scanning pg_extension is a costly operation, therefore we
+ * implement a caching mechanism and reset it with the help of the relcache
+ * callback mechanism.
+ *
+ * Please also see ag_ProcessUtility_hook() function for more details.
+ */
+bool
+is_age_extension_exists(void)
+{
+    static bool callback_registered = false;
+
+    if (extension_cache_is_valid)
+        return age_extension_exists;
+
+    if (!callback_registered)
+    {
+        CacheRegisterRelcacheCallback(invalidate_extension_cache_callback,
+                                      (Datum) 0);
+        callback_registered = true;
+    }
+
+    age_extension_exists = OidIsValid(get_extension_oid("age", true));
+
+    extension_cache_is_valid = true;
+
+    return age_extension_exists;
+}
 
 void object_access_hook_init(void)
 {
@@ -76,6 +124,60 @@ void process_utility_hook_fini(void)
 }
 
 /*
+ * True when this VACUUM rewrites the heap, which only FULL does. Plain VACUUM
+ * and ANALYZE leave live tuples where they are, so cached TIDs stay correct.
+ */
+static bool vacuum_rewrites_heap(VacuumStmt *vacuum_stmt)
+{
+    ListCell *lc;
+
+    foreach(lc, vacuum_stmt->options)
+    {
+        DefElem *def = (DefElem *) lfirst(lc);
+
+        if (strcmp(def->defname, "full") == 0)
+        {
+            return defGetBoolean(def);
+        }
+    }
+
+    return false;
+}
+
+/*
+ * Invalidate the graph owning this relation, if it owns one.
+ *
+ * Resolved without taking a lock: the caller is about to run a command that
+ * wants AccessExclusiveLock on the same relation, and the OID is only used to
+ * find a graph and bump a counter. If the name no longer resolves we simply do
+ * not bump, which is what would happen if the command failed anyway.
+ */
+static void invalidate_graph_for_rangevar(RangeVar *relation)
+{
+    Oid rel_oid;
+    Oid graph_oid;
+
+    if (relation == NULL)
+    {
+        return;
+    }
+
+    rel_oid = RangeVarGetRelid(relation, NoLock, true);
+
+    if (!OidIsValid(rel_oid))
+    {
+        return;
+    }
+
+    graph_oid = get_graph_oid_for_table(rel_oid);
+
+    if (OidIsValid(graph_oid))
+    {
+        increment_graph_version(graph_oid);
+    }
+}
+
+/*
  * When Postgres tries to drop AGE using the standard logic, two issues occur:
  *
  * 1. The schema that graphs in stored in are not dropped.
@@ -84,61 +186,197 @@ void process_utility_hook_fini(void)
  * information in the indexes and tables being dropped. To prevent an error
  * from being thrown, we need to disable the object_access_hook before dropping
  * the extension.
+ *
+ * Besides that, we want to notify other backends about the fact that "age"
+ * extension was probably created/dropped so that they can enable/disable
+ * hooks.
  */
 void ag_ProcessUtility_hook(PlannedStmt *pstmt, const char *queryString,
                             bool readOnlyTree, ProcessUtilityContext context,
                             ParamListInfo params, QueryEnvironment *queryEnv,
                             DestReceiver *dest, QueryCompletion *qc)
 {
-    if (is_age_drop(pstmt))
+    bool creating_age = false;
+    bool dropping_age = false;
+
+    if (!IsAbortedTransactionBlockState())
     {
-        drop_age_extension((DropStmt *)pstmt->utilityStmt);
+        Node *parsetree = pstmt->utilityStmt;
+
+        switch (nodeTag(parsetree))
+        {
+            case T_CreateExtensionStmt:
+                {
+                    CreateExtensionStmt *stmt =
+                        (CreateExtensionStmt *) parsetree;
+                    creating_age = strcmp(stmt->extname, "age") == 0;
+                }
+                break;
+            case T_DropStmt:
+                {
+                    DropStmt *stmt = (DropStmt *) parsetree;
+
+                    if (stmt->removeType != OBJECT_EXTENSION)
+                        break;
+
+                    if (!is_age_drop(stmt))
+                        break;
+
+                    dropping_age = true;
+                }
+                break;
+            case T_TruncateStmt:
+                {
+                    /*
+                     * Check for TRUNCATE on graph label tables. If any
+                     * truncated table is a graph label table, increment the
+                     * version counter for that graph to invalidate VLE caches.
+                     * We do this before the truncate executes so the cache is
+                     * invalidated regardless.
+                     */
+                    TruncateStmt *tstmt = (TruncateStmt *) parsetree;
+                    ListCell *lc;
+
+                    foreach(lc, tstmt->relations)
+                    {
+                        RangeVar *rv = (RangeVar *) lfirst(lc);
+                        Oid rel_oid = RangeVarGetRelid(rv, AccessShareLock,
+                                                       true);
+
+                        if (OidIsValid(rel_oid))
+                        {
+                            Oid graph_oid =
+                                get_graph_oid_for_table(rel_oid);
+
+                            if (OidIsValid(graph_oid))
+                            {
+                                increment_graph_version(graph_oid);
+                            }
+                        }
+                    }
+                }
+                break;
+            case T_VacuumStmt:
+                {
+                    /*
+                     * VACUUM FULL rewrites the heap, so every TID the VLE
+                     * cache holds moves. Nothing else reports that: it fires
+                     * no trigger and touches no version counter, so a cached
+                     * context would keep resolving stale TIDs against the new
+                     * file and read the wrong tuple, or a block past the end
+                     * of a now shorter relation.
+                     */
+                    VacuumStmt *vstmt = (VacuumStmt *) parsetree;
+
+                    if (vacuum_rewrites_heap(vstmt))
+                    {
+                        if (vstmt->rels == NIL)
+                        {
+                            increment_all_graph_versions();
+                        }
+                        else
+                        {
+                            ListCell *lc;
+
+                            foreach(lc, vstmt->rels)
+                            {
+                                VacuumRelation *vrel =
+                                    (VacuumRelation *) lfirst(lc);
+
+                                invalidate_graph_for_rangevar(vrel->relation);
+                            }
+                        }
+                    }
+                }
+                break;
+            case T_ClusterStmt:
+                {
+                    /* CLUSTER rewrites the heap for the same reason. */
+                    ClusterStmt *cstmt = (ClusterStmt *) parsetree;
+
+                    if (cstmt->relation == NULL)
+                    {
+                        increment_all_graph_versions();
+                    }
+                    else
+                    {
+                        invalidate_graph_for_rangevar(cstmt->relation);
+                    }
+                }
+                break;
+            default:
+                break;
+        }
     }
-    else if (prev_process_utility_hook)
+
+    if (dropping_age)
     {
-        (*prev_process_utility_hook) (pstmt, queryString, readOnlyTree, context,
-                                      params, queryEnv, dest, qc);
+        /* Remove all graphs */
+        drop_graphs(get_graphnames());
+
+        /* Remove the object access hook */
+        object_access_hook_fini();
     }
-    else
+
+    PG_TRY();
     {
-        Assert(IsA(pstmt, PlannedStmt));
-        Assert(pstmt->commandType == CMD_UTILITY);
-        Assert(queryString != NULL);	/* required as of 8.4 */
-        Assert(qc == NULL || qc->commandTag == CMDTAG_UNKNOWN);
-        standard_ProcessUtility(pstmt, queryString, readOnlyTree, context,
-                                params, queryEnv, dest, qc);
+        if (prev_process_utility_hook)
+        {
+            (*prev_process_utility_hook) (pstmt, queryString, readOnlyTree,
+                                          context, params, queryEnv, dest,
+                                          qc);
+        }
+        else
+        {
+            Assert(IsA(pstmt, PlannedStmt));
+            Assert(pstmt->commandType == CMD_UTILITY);
+            Assert(queryString != NULL);
+            Assert(qc == NULL || qc->commandTag == CMDTAG_UNKNOWN);
+            standard_ProcessUtility(pstmt, queryString, readOnlyTree, context,
+                                    params, queryEnv, dest, qc);
+        }
     }
-}
+    PG_CATCH();
+    {
+        if (dropping_age)
+        {
+            /*
+             * We have to restore the disabled object_access_hook if
+             * DROP EXTENSION age failed.
+             */
+            object_access_hook_init();
+        }
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
 
-static void drop_age_extension(DropStmt *stmt)
-{
-    /* Remove all graphs */
-    drop_graphs(get_graphnames());
+    if (dropping_age)
+    {
+        /* reset global variables for OIDs */
+        clear_global_Oids_AGTYPE();
+        clear_global_Oids_GRAPHID();
+        clear_global_Oids_VERTEX_EDGE();
 
-    /* Remove the object access hook */
-    object_access_hook_fini();
+        /* Restore the object access hook */
+        object_access_hook_init();
+    }
 
-    /*
-     * Run Postgres' logic to perform the remaining work to drop the
-     * extension.
-     */
-    RemoveObjects(stmt);
-
-    /* reset global variables for OIDs */
-    clear_global_Oids_AGTYPE();
-    clear_global_Oids_GRAPHID();
+    if (creating_age || dropping_age)
+    {
+        /* Notify all backends that pg_extension was modified. */
+        CacheInvalidateRelcacheByRelid(ExtensionRelationId);
+    }
 }
 
 /* Check to see if the Utility Command is to drop the AGE Extension. */
-static bool is_age_drop(PlannedStmt *pstmt)
+static bool is_age_drop(DropStmt *drop_stmt)
 {
     ListCell *lc;
-    DropStmt *drop_stmt;
 
-    if (!IsA(pstmt->utilityStmt, DropStmt))
+    if (!is_age_extension_exists())
+    {
         return false;
-
-    drop_stmt = (DropStmt *)pstmt->utilityStmt;
+    }
 
     foreach(lc, drop_stmt->objects)
     {
@@ -149,8 +387,10 @@ static bool is_age_drop(PlannedStmt *pstmt)
             String *val = (String *)obj;
             char *str = val->sval;
 
-            if (!pg_strcasecmp(str, "age"))
+            if (strcmp(str, "age") == 0)
+            {
                 return true;
+            }
         }
     }
 
@@ -171,16 +411,16 @@ static void object_access(ObjectAccessType access, Oid class_id, Oid object_id,
     if (prev_object_access_hook)
         prev_object_access_hook(access, class_id, object_id, sub_id, arg);
 
+    if (!is_age_extension_exists())
+    {
+        return;
+    }
+
     /* We are interested in DROP SCHEMA and DROP TABLE commands. */
     if (access != OAT_DROP)
+    {
         return;
-
-    /*
-     * Age might be installed into shared_preload_libraries before extension is
-     * created. In this case we must bail out from this hook.
-     */
-    if (!OidIsValid(get_namespace_oid("ag_catalog", true)))
-        return;
+    }
 
     drop_arg = arg;
 

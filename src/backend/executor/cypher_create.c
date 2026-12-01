@@ -25,6 +25,7 @@
 #include "catalog/ag_label.h"
 #include "executor/cypher_executor.h"
 #include "executor/cypher_utils.h"
+#include "utils/age_global_graph.h"
 
 static void begin_cypher_create(CustomScanState *node, EState *estate,
                                 int eflags);
@@ -208,6 +209,9 @@ static TupleTableSlot *exec_cypher_create(CustomScanState *node)
      */
     do
     {
+        /* Release generated-column scratch from the preceding row. */
+        ResetPerTupleExprContext(estate);
+
         /*Process the subtree first */
         Decrement_Estate_CommandId(estate)
         slot = ExecProcNode(node->ss.ps.lefttree);
@@ -243,11 +247,37 @@ static TupleTableSlot *exec_cypher_create(CustomScanState *node)
      */
     if (!used)
     {
+        /*
+         * This clause is finished. Make everything it wrote visible to the
+         * clauses that read after it.
+         *
+         * Entities are inserted with the global command id (see
+         * insert_entity_tuple), and CommandCounterIncrement() above advances
+         * that id once per input row. es_snapshot->curcid does not follow it,
+         * so without this it stays one step past the command id used by the
+         * first input row, and everything written by the remaining rows is
+         * invisible for the rest of the statement (issue #2493).
+         *
+         * Syncing here, rather than after each row, is what keeps the clause
+         * from seeing its own writes: by this point the subtree is exhausted,
+         * so raising curcid cannot feed a created row back into the pattern
+         * that created it.
+         *
+         * Max() because Increment_Estate_CommandId can push curcid above the
+         * global command id, and lowering it would hide tuples that are
+         * already visible.
+         */
+        estate->es_snapshot->curcid = Max(estate->es_snapshot->curcid,
+                                          GetCurrentCommandId(false));
+
         return NULL;
     }
 
     /* update the current command Id */
     CommandCounterIncrement();
+
+    /* invalidate VLE cache — graph was mutated */
+    increment_graph_version(css->graph_oid);
 
     /* if this was a terminal CREATE just return NULL */
     if (terminal)
@@ -392,7 +422,7 @@ static void create_edge(cypher_create_custom_scan_state *css,
 
     estate->es_result_relations = &resultRelInfo;
 
-    ExecClearTuple(elemTupleSlot);
+    clear_entity_slot(elemTupleSlot);
 
     /* Graph Id for the edge */
     id = ExecEvalExpr(node->id_expr_state, econtext, &isNull);
@@ -432,7 +462,7 @@ static void create_edge(cypher_create_custom_scan_state *css,
         Datum result;
 
         result = make_edge(
-            id, start_id, end_id, CStringGetDatum(node->label_name),
+            id, start_id, end_id, string_to_agtype(node->label_name),
             scanTupleSlot->tts_values[node->prop_attr_num]);
 
         if (CYPHER_TARGET_NODE_IN_PATH(node->flags))
@@ -487,7 +517,7 @@ static Datum create_vertex(cypher_create_custom_scan_state *css,
 
         estate->es_result_relations = &resultRelInfo;
 
-        ExecClearTuple(elemTupleSlot);
+        clear_entity_slot(elemTupleSlot);
 
         /* get the next graphid for this vertex. */
         id = ExecEvalExpr(node->id_expr_state, econtext, &isNull);
@@ -522,7 +552,7 @@ static Datum create_vertex(cypher_create_custom_scan_state *css,
             scantuple = ps->ps_ExprContext->ecxt_scantuple;
 
             /* make the vertex agtype */
-            result = make_vertex(id, CStringGetDatum(node->label_name),
+            result = make_vertex(id, string_to_agtype(node->label_name),
                 scanTupleSlot->tts_values[node->prop_attr_num]);
 
             /* append to the path list */
